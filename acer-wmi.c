@@ -78,6 +78,10 @@ MODULE_LICENSE("GPL");
 #define ACER_WMID_SET_GAMING_MISC_SETTING_METHODID 22
 #define ACER_WMID_GET_GAMING_MISC_SETTING_METHODID 23
 
+
+#define ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID 20
+#define ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID 21
+
 #define ACER_GAMING_FAN_BEHAVIOR_CPU BIT(0)
 #define ACER_GAMING_FAN_BEHAVIOR_GPU BIT(3)
 
@@ -111,6 +115,8 @@ MODULE_LICENSE("GPL");
 #define WMID_GUID3		"61EF69EA-865C-4BC3-A502-A0DEBA0CB531"
 #define WMID_GUID4		"7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56"
 
+// battery
+#define WMID_GUID5		"79772EC5-04B1-4bfd-843C-61E7F77B6CC9"
 /*
  * Acer ACPI event GUIDs
  */
@@ -281,6 +287,35 @@ struct wmid3_gds_return_value {	/* Get Device Status return value*/
 	u8 ec_return_value;	/* EC Return Value */
 	u16 devices;		/* Current Device Status */
 	u32 reserved;
+} __packed;
+
+enum battery_mode {
+	HEALTH_MODE = 1,
+	CALIBRATION_MODE = 2 
+};
+
+struct get_battery_health_control_status_input {
+	u8 uBatteryNo;
+	u8 uFunctionQuery;
+	u8 uReserved[2];
+} __packed;
+
+struct get_battery_health_control_status_output {
+	u8 uFunctionList;
+	u8 uReturn[2];
+	u8 uFunctionStatus[5];
+} __packed;
+
+struct set_battery_health_control_input {
+	u8 uBatteryNo;
+	u8 uFunctionMask;
+	u8 uFunctionStatus;
+	u8 uReservedIn[5];
+} __packed;
+
+struct set_battery_health_control_output {
+	u8 uReturn;
+	u8 uReservedOut;
 } __packed;
 
 struct hotkey_function_type_aa {
@@ -2814,8 +2849,119 @@ static ssize_t fan_speed_store(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RW(fan_speed);
 
+/*
+ * Battery Health Control (80% Limit)
+ */
+static acpi_status battery_health_query(int mode, int *enabled)
+{
+	acpi_status status;
+	union acpi_object *obj;
+	struct get_battery_health_control_status_input params = {
+		.uBatteryNo = 0x1,
+		.uFunctionQuery = 0x1,
+		.uReserved = { 0x0, 0x0 }
+	};
+	struct get_battery_health_control_status_output ret;
+	struct acpi_buffer input = { sizeof(params), &params };
+	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+
+	status = wmi_evaluate_method(WMID_GUID5, 0, ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID, &input, &output);
+	if (ACPI_FAILURE(status))
+		return status;
+	
+	obj = output.pointer;
+	if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 8) {
+		pr_err("Unexpected output format getting battery health status\n");
+		goto failed;
+	}
+	
+	ret = *((struct get_battery_health_control_status_output *)obj->buffer.pointer);
+	
+	if (mode == HEALTH_MODE) {
+		*enabled = ret.uFunctionStatus[0];
+	} else if (mode == CALIBRATION_MODE) {
+		*enabled = ret.uFunctionStatus[1];
+	} else {
+		goto failed;
+	}
+
+	kfree(obj);
+	return AE_OK;
+
+failed:
+	kfree(obj);
+	return AE_ERROR;
+}
+
+static acpi_status battery_health_set(u8 function, u8 function_status)
+{
+	acpi_status status;
+	union acpi_object *obj;
+	struct set_battery_health_control_input params = {
+		.uBatteryNo = 0x1,
+		.uFunctionMask = function,
+		.uFunctionStatus = function_status,
+		.uReservedIn = { 0x0, 0x0, 0x0, 0x0, 0x0 }
+	};
+	struct set_battery_health_control_output ret;
+	struct acpi_buffer input = { sizeof(params), &params };
+	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+
+	status = wmi_evaluate_method(WMID_GUID5, 0, ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID, &input, &output);
+	if (ACPI_FAILURE(status))
+		return status;
+	
+	obj = output.pointer;
+	if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 4) {
+		pr_err("Unexpected output format setting battery health status\n");
+		goto failed;
+	}
+	
+	ret = *((struct set_battery_health_control_output *)obj->buffer.pointer);
+	
+	if (ret.uReturn != 0 && ret.uReservedOut != 0) {
+		pr_err("Failed to set battery health status\n");
+		goto failed;
+	}
+
+	kfree(obj);
+	return AE_OK;
+
+failed:
+	kfree(obj);
+	return AE_ERROR;
+}
+
+static ssize_t battery_limiter_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int enabled;
+	acpi_status status = battery_health_query(HEALTH_MODE, &enabled);
+
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+
+	return sprintf(buf, "%d\n", enabled);
+}
+
+static ssize_t battery_limiter_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	u8 val;
+	if (sscanf(buf, "%hhd", &val) != 1)
+		return -EINVAL;
+
+	if (val != 0 && val != 1)
+		return -EINVAL;
+	  
+	if (battery_health_set(HEALTH_MODE, val) != AE_OK)
+		return -ENODEV;
+	  
+	return count;
+}
+static DEVICE_ATTR_RW(battery_limiter);
+
 static struct attribute *predator_attrs[] = {
 	&dev_attr_fan_speed.attr,
+	&dev_attr_battery_limiter.attr,
 	NULL
 };
 
